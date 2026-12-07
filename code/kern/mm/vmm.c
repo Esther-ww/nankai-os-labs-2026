@@ -202,7 +202,35 @@ out:
     return ret;
 }
 
-//lab5 function3 YOUR CODE 
+//lab5 function3 2412000
+// The caller holds from->mm_lock and provides a fresh mm with a root table.
+// On failure, to retains its partial VMAs so exit_mmap/mm_destroy can unwind.
+int dup_mmap(struct mm_struct *to, struct mm_struct *from)
+{
+    assert(to != NULL && from != NULL && to != from);
+    assert(to->pgdir != NULL && from->pgdir != NULL);
+    assert(list_empty(&to->mmap_list));
+    list_entry_t *head = &from->mmap_list;
+    for (list_entry_t *le = list_next(head); le != head; le = list_next(le))
+    {
+        struct vma_struct *vma = le2vma(le, list_link);
+        struct vma_struct *new_vma = vma_create(vma->vm_start, vma->vm_end,
+                                              vma->vm_flags);
+        if (new_vma == NULL)
+        {
+            return -E_NO_MEM;
+        }
+        insert_vma_struct(to, new_vma);
+        int ret = copy_range(to->pgdir, from->pgdir, vma->vm_start,
+                             vma->vm_end, 0);
+        if (ret != 0)
+        {
+            return ret;
+        }
+    }
+    return 0;
+}
+
 
 
 

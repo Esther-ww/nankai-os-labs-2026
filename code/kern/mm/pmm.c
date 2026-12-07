@@ -87,7 +87,82 @@ size_t nr_free_pages(void)
     return ret;
 }
 
-//lab2 请补充你在lab2中的代码
+//lab2 2412000: migrate the verified group Lab4 page initialization.
+static void page_init(void)
+{
+    extern char end[];
+
+    uintptr_t mem_base = get_memory_base();
+    uintptr_t mem_size = get_memory_size();
+
+    if (mem_size == 0 || mem_base != DRAM_BASE ||
+        mem_size > (uintptr_t)-1 - mem_base)
+    {
+        panic("page_init: invalid physical memory");
+    }
+
+    // 将 DTB 报告的内存范围限制在 本工程的管理上界内。
+    uintptr_t mem_end = mem_base + mem_size;
+    const uintptr_t physical_limit = KERNTOP - PHYSICAL_MEMORY_OFFSET;
+    if (mem_end > physical_limit)
+    {
+        mem_end = physical_limit;
+    }
+    mem_end = ROUNDDOWN(mem_end, PGSIZE);
+
+    if (mem_end <= KERNBASE - PHYSICAL_MEMORY_OFFSET)
+    {
+        panic("page_init: insufficient physical memory");
+    }
+
+    va_pa_offset = PHYSICAL_MEMORY_OFFSET;
+    npage = PPN(mem_end);
+
+    cprintf("physical memory map:\n");
+    cprintf("  memory: 0x%016lx, [0x%016lx, 0x%016lx].\n",
+            mem_size, mem_base, mem_base + mem_size - 1);
+
+    // 在内核镜像末尾之后放置页描述符数组。
+    uintptr_t pages_start = ROUNDUP((uintptr_t)end, PGSIZE);
+    size_t page_count = npage - nbase;
+    if (page_count > (size_t)-1 / sizeof(struct Page))
+    {
+        panic("page_init: page descriptor size overflow");
+    }
+
+    size_t pages_bytes = page_count * sizeof(struct Page);
+    if (pages_start > (uintptr_t)-1 - pages_bytes)
+    {
+        panic("page_init: descriptor address overflow");
+    }
+
+    uintptr_t pages_end = pages_start + pages_bytes;
+    if (PADDR(pages_start) >= mem_end || PADDR(pages_end) > mem_end)
+    {
+        panic("page_init: insufficient space for descriptors");
+    }
+
+    // 先把所有物理页标为保留，再交给分配器登记空闲区。
+    pages = (struct Page *)pages_start;
+    for (size_t i = 0; i < page_count; i++)
+    {
+        struct Page *page = &pages[i];
+        page->flags = 0;
+        page->property = 0;
+        set_page_ref(page, 0);
+        SetPageReserved(page);
+        list_init(&page->page_link);
+    }
+
+    uintptr_t free_start = ROUNDUP(PADDR(pages_end), PGSIZE);
+    if (free_start < mem_end)
+    {
+        init_memmap(pa2page(free_start), (mem_end - free_start) / PGSIZE);
+    }
+
+    cprintf("page_init: initialization completed\n");
+    cprintf("page_init: free pages = %lu\n", nr_free_pages());
+}
 
 // boot_map_segment - setup&enable the paging mechanism
 // parameters
@@ -256,72 +331,150 @@ void unmap_range(pde_t *pgdir, uintptr_t start, uintptr_t end)
     } while (start != 0 && start < end);
 }
 
+//lab5 2412000: reclaim only empty page-table pages, including tables left
+// by a failed get_pte(create=1). Other VMAs may occupy the same upper table.
 void exit_range(pde_t *pgdir, uintptr_t start, uintptr_t end)
 {
     assert(start % PGSIZE == 0 && end % PGSIZE == 0);
     assert(USER_ACCESS(start, end));
-
-    uintptr_t d1start, d0start;
-    int free_pt, free_pd0;
-    pde_t *pd0, *pt, pde1, pde0;
-    d1start = ROUNDDOWN(start, PDSIZE);
-    d0start = ROUNDDOWN(start, PTSIZE);
-    do
+    for (uintptr_t addr = ROUNDDOWN(start, PTSIZE); addr < end; addr += PTSIZE)
     {
-        // level 1 page directory entry
-        pde1 = pgdir[PDX1(d1start)];
-        // if there is a valid entry, get into level 0
-        // and try to free all page tables pointed to by
-        // all valid entries in level 0 page directory,
-        // then try to free this level 0 page directory
-        // and update level 1 entry
-        if (pde1 & PTE_V)
+        pde_t *pdep1 = &pgdir[PDX1(addr)];
+        if (!(*pdep1 & PTE_V))
         {
-            pd0 = page2kva(pde2page(pde1));
-            // try to free all page tables
-            free_pd0 = 1;
-            do
+            continue;
+        }
+        pde_t *pd0 = page2kva(pde2page(*pdep1));
+        pde_t *pdep0 = &pd0[PDX0(addr)];
+        if (*pdep0 & PTE_V)
+        {
+            pte_t *pt = page2kva(pde2page(*pdep0));
+            bool empty = 1;
+            for (size_t i = 0; i < NPTEENTRY; i++)
             {
-                pde0 = pd0[PDX0(d0start)];
-                if (pde0 & PTE_V)
+                if (pt[i] != 0)
                 {
-                    pt = page2kva(pde2page(pde0));
-                    // try to free page table
-                    free_pt = 1;
-                    for (int i = 0; i < NPTEENTRY; i++)
-                        if (pt[i] & PTE_V)
-                        {
-                            free_pt = 0;
-                            break;
-                        }
-                    // free it only when all entry are already invalid
-                    if (free_pt)
-                    {
-                        free_page(pde2page(pde0));
-                        pd0[PDX0(d0start)] = 0;
-                    }
+                    empty = 0;
+                    break;
                 }
-                else
-                    free_pd0 = 0;
-                d0start += PTSIZE;
-            } while (d0start != 0 && d0start < d1start + PDSIZE && d0start < end);
-            // free level 0 page directory only when all pde0s in it are already invalid
-            if (free_pd0)
+            }
+            if (empty)
             {
-                free_page(pde2page(pde1));
-                pgdir[PDX1(d1start)] = 0;
+                struct Page *page = pde2page(*pdep0);
+                *pdep0 = 0;
+                set_page_ref(page, 0);
+                free_page(page);
             }
         }
-        d1start += PDSIZE;
-        d0start = d1start;
-    } while (d1start != 0 && d1start < end);
+        bool empty = 1;
+        for (size_t i = 0; i < NPDEENTRY; i++)
+        {
+            if (pd0[i] != 0)
+            {
+                empty = 0;
+                break;
+            }
+        }
+        if (empty)
+        {
+            struct Page *page = pde2page(*pdep1);
+            *pdep1 = 0;
+            set_page_ref(page, 0);
+            free_page(page);
+        }
+    }
 }
 
 
-//lab5 function3 YOUR CODE 
+//lab5 function3 2412000
+// Basic Lab5 uses eager copying. share is reserved for the optional COW task;
+// it never enables writable sharing here. CLONE_VM is handled by copy_mm.
+// The caller owns rollback of already inserted pages/page tables via exit_mmap.
+int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool share)
+{
+    (void)share;
+    if (to == NULL || from == NULL || to == from ||
+        start % PGSIZE != 0 || end % PGSIZE != 0 ||
+        start < USERBASE || start > end || end > USERTOP)
+    {
+        return -E_INVAL;
+    }
+    while (start < end)
+    {
+        pte_t *ptep = get_pte(from, start, 0);
+        if (ptep == NULL)
+        {
+            start = ROUNDDOWN(start + PTSIZE, PTSIZE);
+            continue;
+        }
+        if (*ptep & PTE_V)
+        {
+            struct Page *page = pte2page(*ptep);
+            struct Page *new_page = alloc_page();
+            if (new_page == NULL)
+            {
+                return -E_NO_MEM;
+            }
+            memcpy(page2kva(new_page), page2kva(page), PGSIZE);
+            int ret = page_insert(to, new_page, start, *ptep & PTE_USER);
+            if (ret != 0)
+            {
+                free_page(new_page);
+                return ret;
+            }
+        }
+        start += PGSIZE;
+    }
+    return 0;
+}
 
 
-//lab4 请补充你在lab4中的代码
+
+//lab4 2412000: migrate the group page mapping implementation.
+void page_remove(pde_t *pgdir, uintptr_t la)
+{
+    pte_t *ptep = get_pte(pgdir, la, 0);
+    if (ptep == NULL || !(*ptep & PTE_V))
+    {
+        return;
+    }
+
+    struct Page *page = pte2page(*ptep);
+    *ptep = 0;
+    tlb_invalidate(pgdir, la);
+
+    if (page_ref_dec(page) == 0)
+    {
+        free_page(page);
+    }
+}
+
+int page_insert(pde_t *pgdir, struct Page *page, uintptr_t la, uint32_t perm)
+{
+    pte_t *ptep = get_pte(pgdir, la, 1);
+    if (ptep == NULL)
+    {
+        return -E_NO_MEM;
+    }
+
+    struct Page *old_page = NULL;
+    if (*ptep & PTE_V)
+    {
+        old_page = pte2page(*ptep);
+    }
+
+    page_ref_inc(page);
+    // 同时置 Accessed/Dirty：较新的 QEMU 默认按 Svade 处理，A/D 为 0 的页
+    // 第一次访问就会页故障（旧 QEMU 由硬件补位，两种环境都正确）。
+    *ptep = pte_create(page2ppn(page), perm | PTE_A | PTE_D);
+    tlb_invalidate(pgdir, la);
+
+    if (old_page != NULL && page_ref_dec(old_page) == 0)
+    {
+        free_page(old_page);
+    }
+    return 0;
+}
 
 
 // invalidate a TLB entry, but only if the page tables being

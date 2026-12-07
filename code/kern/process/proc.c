@@ -83,7 +83,42 @@ void kernel_thread_entry(void);
 void forkrets(struct trapframe *tf);
 void switch_to(struct context *from, struct context *to);
 
-//lab4 请补充你在lab4中的代码
+//lab4 2412000: scheduling prerequisites (B owns alloc_proc/copy_thread/proc_init).
+static struct proc_struct *alloc_proc(void);
+static void copy_thread(struct proc_struct *proc, uintptr_t esp, struct trapframe *tf);
+
+void cpu_idle(void)
+{
+    for (;;) {
+        if (current->need_resched) {
+            schedule();
+        }
+    }
+}
+
+void proc_run(struct proc_struct *proc)
+{
+    if (proc == current) {
+        return;
+    }
+
+    bool intr_flag;
+    local_intr_save(intr_flag);
+    struct proc_struct *prev = current;
+    current = proc;
+
+    // pgdir holds a physical byte address. Sv39 stores its page number.
+    uintptr_t satp_value = ((uintptr_t)SATP_MODE_SV39 << 60)
+                         | (proc->pgdir >> RISCV_PGSHIFT);
+    write_csr(satp, satp_value);
+    flush_tlb();
+    switch_to(&prev->context, &proc->context);
+    // This stack resumes here when the previous thread is selected again.
+    local_intr_restore(intr_flag);
+}
+
+
+
 
 //lab5 function2 2413978 update alloc_proc
 // alloc_proc - alloc a proc_struct and init all fields of proc_struct
@@ -321,7 +356,49 @@ put_pgdir(struct mm_struct *mm)
     free_page(kva2page(mm->pgdir));
 }
 
-//lab5 function3 YOUR CODE update copy_mm
+//lab5 function3 2412000 update copy_mm
+static int
+copy_mm(uint32_t clone_flags, struct proc_struct *proc)
+{
+    struct mm_struct *oldmm = current->mm;
+    assert(proc->mm == NULL);
+    if (oldmm == NULL) {
+        proc->pgdir = boot_pgdir_pa;
+        return 0;
+    }
+
+    struct mm_struct *mm;
+    if (clone_flags & CLONE_VM) {
+        mm = oldmm;
+    } else {
+        if ((mm = mm_create()) == NULL) {
+            return -E_NO_MEM;
+        }
+        int ret = setup_pgdir(mm);
+        if (ret != 0) {
+            mm_destroy(mm);
+            return ret;
+        }
+        lock_mm(oldmm);
+        ret = dup_mmap(mm, oldmm);
+        unlock_mm(oldmm);
+        if (ret != 0) {
+            // Includes the partly copied VMA and any intermediate page tables.
+            exit_mmap(mm);
+            put_pgdir(mm);
+            mm_destroy(mm);
+            return ret;
+        }
+    }
+    mm_count_inc(mm);
+    proc->mm = mm;
+    proc->pgdir = PADDR(mm->pgdir);
+    return 0;
+}
+
+
+
+
 
 
 
@@ -347,7 +424,50 @@ copy_thread(struct proc_struct *proc, uintptr_t esp, struct trapframe *tf)
     proc->pgdir = (proc->mm == NULL) ? boot_pgdir_pa : PADDR(proc->mm->pgdir);
 }
 
-//lab5 function3 YOUR CODE
+//lab5 function3 2412000
+int
+do_fork(uint32_t clone_flags, uintptr_t stack, struct trapframe *tf)
+{
+    if (nr_process >= MAX_PROCESS) {
+        return -E_NO_FREE_PROC;
+    }
+    if (tf == NULL) {
+        return -E_INVAL;
+    }
+    struct proc_struct *proc = alloc_proc();
+    if (proc == NULL) {
+        return -E_NO_MEM;
+    }
+    proc->parent = current;
+    int ret = setup_kstack(proc);
+    if (ret != 0) {
+        goto bad_proc;
+    }
+    ret = copy_mm(clone_flags, proc);
+    if (ret != 0) {
+        goto bad_stack;
+    }
+    // B's copy_thread installs forkret, child a0=0 and the requested user sp.
+    copy_thread(proc, stack, tf);
+
+    bool intr_flag;
+    local_intr_save(intr_flag);
+    proc->pid = get_pid();
+    hash_proc(proc);
+    set_links(proc);
+    local_intr_restore(intr_flag);
+    wakeup_proc(proc);
+    return proc->pid;
+
+bad_stack:
+    put_kstack(proc);
+bad_proc:
+    kfree(proc);
+    return ret;
+}
+
+
+
 
 
 //lab5 function4 2413978 do_wait
@@ -429,7 +549,92 @@ found:
     return 0;
 }
 
-//lab5 function4 YOUR CODE  (do_exit / do_yield / do_kill，由 C 负责)
+//lab5 function4 2412000
+int
+do_exit(int error_code)
+{
+    if (current == idleproc || current == initproc) {
+        panic("idle/init cannot exit.\n");
+    }
+    struct mm_struct *mm = current->mm;
+    if (mm != NULL) {
+        // Stop using this user page table before freeing its final reference.
+        write_csr(satp, ((uintptr_t)SATP_MODE_SV39 << 60)
+                        | (boot_pgdir_pa >> RISCV_PGSHIFT));
+        flush_tlb();
+        current->mm = NULL;
+        current->pgdir = boot_pgdir_pa;
+        if (mm_count_dec(mm) == 0) {
+            exit_mmap(mm);
+            put_pgdir(mm);
+            mm_destroy(mm);
+        }
+    }
+
+    bool intr_flag;
+    local_intr_save(intr_flag);
+    current->exit_code = error_code;
+    current->state = PROC_ZOMBIE;
+    struct proc_struct *parent = current->parent;
+    assert(parent != NULL && initproc != NULL);
+    if (parent->wait_state == WT_CHILD) {
+        wakeup_proc(parent);
+    }
+    // Move all children, including zombies, to init without changing nr_process.
+    while (current->cptr != NULL) {
+        struct proc_struct *child = current->cptr;
+        current->cptr = child->optr;
+        if (current->cptr != NULL) {
+            current->cptr->yptr = NULL;
+        }
+        child->parent = initproc;
+        child->yptr = NULL;
+        child->optr = initproc->cptr;
+        if (initproc->cptr != NULL) {
+            initproc->cptr->yptr = child;
+        }
+        initproc->cptr = child;
+        if (child->state == PROC_ZOMBIE && initproc->wait_state == WT_CHILD) {
+            wakeup_proc(initproc);
+        }
+    }
+    local_intr_restore(intr_flag);
+    // The parent do_wait owns final PCB / kernel-stack reclamation.
+    schedule();
+    panic("do_exit returned from schedule.\n");
+}
+
+int
+do_yield(void)
+{
+    current->need_resched = 1;
+    return 0;
+}
+
+int
+do_kill(int pid)
+{
+    bool intr_flag;
+    int ret = -E_INVAL;
+    local_intr_save(intr_flag);
+    struct proc_struct *proc = find_proc(pid);
+    if (proc != NULL) {
+        if (proc->flags & PF_EXITING) {
+            ret = -E_KILLED;
+        } else {
+            proc->flags |= PF_EXITING;
+            if (proc->wait_state & WT_INTERRUPTED) {
+                wakeup_proc(proc);
+            }
+            ret = 0;
+        }
+    }
+    local_intr_restore(intr_flag);
+    return ret;
+}
+
+
+
 
 
 #define __KERNEL_EXECVE(name, binary, size) ({           \
